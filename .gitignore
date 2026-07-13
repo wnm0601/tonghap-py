@@ -1,0 +1,9 @@
+﻿__pycache__/
+*.py[cod]
+.pytest_cache/
+*.log
+detected_runtime_devices.env
+detected_runtime_devices.json
+run_detected_devices.ps1
+.DS_Store
+Thumbs.db

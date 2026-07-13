@@ -1,0 +1,5 @@
+recommended_FORWARD_ANGLE_DEG=15.0
+distance_cm=131.0
+previous_FORWARD_ANGLE_DEG=0.0
+delta_deg=+15.0
+saved_at=2026-06-26 15:52:19

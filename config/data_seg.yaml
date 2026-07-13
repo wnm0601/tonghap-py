@@ -1,0 +1,10 @@
+path: dataset_seg
+train: images/train
+val: images/val
+test: images/test
+
+names:
+  0: red_box
+  1: blue_cylinder
+  2: black_sphere
+  3: green_star
