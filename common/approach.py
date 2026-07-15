@@ -19,6 +19,166 @@ def _clamp(v, m):
     return max(-m, min(m, v))
 
 
+def _motion_mode(command, epsilon=0.5):
+    """Return the dominant chassis motion mode for a (vx, vy, w) command."""
+    vx, vy, w = command
+    if max(abs(vx), abs(vy), abs(w)) <= epsilon:
+        return "STOP"
+    if abs(w) > max(abs(vx), abs(vy)):
+        return "TURN_RIGHT" if w > 0 else "TURN_LEFT"
+    if abs(vx) >= abs(vy):
+        return "FORWARD" if vx > 0 else "REVERSE"
+    return "STRAFE_RIGHT" if vy > 0 else "STRAFE_LEFT"
+
+
+def _wheel_commands(command):
+    """Return logical FL/FR/RL/RR commands without normalization."""
+    vx, vy, w = command
+    return (vx + vy + w, vx - vy - w, vx - vy + w, vx + vy - w)
+
+
+def _move_toward(current, target, max_delta):
+    if current < target:
+        return min(current + max_delta, target)
+    if current > target:
+        return max(current - max_delta, target)
+    return target
+
+
+class MotionTransitionController:
+    """자동주행 방향 전환 시 감속-정지대기-재가속을 강제한다.
+
+    firmware의 PWM ramp와 별도로 PC 명령 자체를 천천히 바꾼다. 전진/후진/회전
+    모드가 달라지거나 논리 바퀴 중 하나라도 회전 부호가 바뀌면 현재 명령을 0까지
+    감속하고, ``stop_hold_s`` 동안 ``V 0 0 0``을 유지한 뒤 새 방향으로 가속한다.
+    ``STOP``/``ESTOP`` 같은 즉시 안전정지는 호출측이 직접 전송하고 ``reset()``한다.
+    """
+
+    def __init__(self, accel_pct_s=35.0, decel_pct_s=70.0,
+                 stop_hold_s=0.4, epsilon_pct=0.5, max_dt_s=0.5):
+        if accel_pct_s <= 0 or decel_pct_s <= 0:
+            raise ValueError("accel_pct_s and decel_pct_s must be positive")
+        if stop_hold_s < 0 or epsilon_pct < 0 or max_dt_s <= 0:
+            raise ValueError("invalid motion transition timing")
+        self.accel_pct_s = float(accel_pct_s)
+        self.decel_pct_s = float(decel_pct_s)
+        self.stop_hold_s = float(stop_hold_s)
+        self.epsilon_pct = float(epsilon_pct)
+        self.max_dt_s = float(max_dt_s)
+        self.reset()
+
+    def reset(self, now_s=None):
+        self.current = (0.0, 0.0, 0.0)
+        self.pending = (0.0, 0.0, 0.0)
+        self.active_mode = "STOP"
+        self.phase = "IDLE"
+        self.hold_until = None
+        self.last_t = None if now_s is None else float(now_s)
+
+    def _normalize(self, command):
+        if len(command) != 3:
+            raise ValueError("motion command must contain vx, vy, w")
+        return tuple(float(max(-100.0, min(100.0, v))) for v in command)
+
+    def _is_zero(self, command):
+        return max(abs(v) for v in command) <= self.epsilon_pct
+
+    def _wheel_reversal(self, current, desired):
+        for old, new in zip(_wheel_commands(current), _wheel_commands(desired)):
+            if abs(old) > self.epsilon_pct and abs(new) > self.epsilon_pct and old * new < 0:
+                return True
+        return False
+
+    def _output(self):
+        values = tuple(0 if abs(v) <= self.epsilon_pct else int(round(v)) for v in self.current)
+        return values + (self.phase,)
+
+    def _decelerate_to_zero(self, dt):
+        step = self.decel_pct_s * dt
+        self.current = tuple(_move_toward(v, 0.0, step) for v in self.current)
+        if self._is_zero(self.current):
+            self.current = (0.0, 0.0, 0.0)
+            pending_mode = _motion_mode(self.pending, self.epsilon_pct)
+            if pending_mode == "STOP":
+                self.phase = "IDLE"
+                self.active_mode = "STOP"
+                self.hold_until = None
+            else:
+                self.phase = "HOLD"
+                self.active_mode = "STOP"
+        return self._output()
+
+    def update(self, desired, now_s):
+        """Return ``(vx, vy, w, phase)`` for the current control tick."""
+        desired = self._normalize(desired)
+        now_s = float(now_s)
+        if self.last_t is None:
+            dt = 0.0
+        else:
+            dt = max(0.0, min(now_s - self.last_t, self.max_dt_s))
+        self.last_t = now_s
+        desired_mode = _motion_mode(desired, self.epsilon_pct)
+
+        if self.phase == "DECEL":
+            self.pending = desired
+            result = self._decelerate_to_zero(dt)
+            if self.phase == "HOLD":
+                self.hold_until = now_s + self.stop_hold_s
+            return result
+
+        if self.phase == "HOLD":
+            self.current = (0.0, 0.0, 0.0)
+            self.pending = desired
+            if desired_mode == "STOP":
+                self.phase = "IDLE"
+                self.active_mode = "STOP"
+                self.hold_until = None
+                return self._output()
+            if self.hold_until is None:
+                self.hold_until = now_s + self.stop_hold_s
+            if now_s < self.hold_until:
+                return self._output()
+            self.phase = "ACCEL"
+            self.active_mode = desired_mode
+            self.hold_until = None
+            return self._output()
+
+        if self.phase == "IDLE":
+            self.current = (0.0, 0.0, 0.0)
+            self.pending = desired
+            if desired_mode == "STOP":
+                return self._output()
+            self.phase = "ACCEL"
+            self.active_mode = desired_mode
+            return self._output()
+
+        direction_changed = (
+            desired_mode != "STOP"
+            and (desired_mode != self.active_mode or self._wheel_reversal(self.current, desired))
+        )
+        if desired_mode == "STOP" or direction_changed:
+            self.pending = desired
+            self.phase = "DECEL"
+            result = self._decelerate_to_zero(dt)
+            if self.phase == "HOLD":
+                self.hold_until = now_s + self.stop_hold_s
+            return result
+
+        self.pending = desired
+        values = []
+        for current, target in zip(self.current, desired):
+            slowing = current * target < 0 or abs(target) < abs(current)
+            rate = self.decel_pct_s if slowing else self.accel_pct_s
+            values.append(_move_toward(current, target, rate * dt))
+        self.current = tuple(values)
+        if all(abs(a - b) <= self.epsilon_pct for a, b in zip(self.current, desired)):
+            self.current = desired
+            self.phase = "RUN"
+        else:
+            self.phase = "ACCEL"
+        return self._output()
+
+
 def cam_approach_command(cam_range_mm, bearing_deg, min_cam_mm=600.0,
                          face_tol_deg=8.0, kw=1.2, vx_far=22, w_max=30):
     """카메라 단독(단안 거리) '원거리' 접근 — LiDAR 가 표적을 아직 못 잡는 구간용.

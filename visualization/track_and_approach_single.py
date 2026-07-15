@@ -96,7 +96,8 @@ from common.camera import (                           # noqa: E402
     FrameGrabber, camera_info,
 )
 from common.color import dominant_color, color_mask  # noqa: E402
-from common.approach import approach_command, cam_approach_command, RangeGate  # noqa: E402
+from common.approach import (                        # noqa: E402
+    MotionTransitionController, RangeGate, approach_command, cam_approach_command)
 
 CHROMATIC = {"red", "orange", "yellow", "green", "cyan", "blue", "purple", "pink"}
 
@@ -281,13 +282,38 @@ def main():
     else:
         print("[정보] --motor-port none -> 구동 비활성(표시만)")
 
+    auto_motion = MotionTransitionController()
+    last_auto_phase = auto_motion.phase
+
     def send(line):
+        nonlocal last_auto_phase
+        if line in ("STOP", "ESTOP"):
+            auto_motion.reset(time.monotonic())
+            last_auto_phase = auto_motion.phase
         if ser is None:
             return
         try:
             ser.write((line + "\n").encode("ascii"))
         except Exception:
             pass
+
+    def send_auto_motion(vx, vy, w):
+        """자동주행 명령에 감속-정지대기-방향전환-가속 보호를 적용한다."""
+        nonlocal last_auto_phase
+        out_vx, out_vy, out_w, phase = auto_motion.update(
+            (vx, vy, w), time.monotonic())
+        send(f"V {out_vx} {out_vy} {out_w}")
+        if phase != last_auto_phase:
+            if phase == "DECEL":
+                print(f"[모션보호] 감속 시작: desired=V {vx} {vy} {w}")
+            elif phase == "HOLD":
+                print("[모션보호] 완전 정지 유지: V 0 0 0")
+            elif phase == "ACCEL":
+                print(f"[모션보호] 새 방향 가속: desired=V {vx} {vy} {w}")
+            elif phase == "RUN":
+                print(f"[모션보호] 목표 속도 도달: V {out_vx} {out_vy} {out_w}")
+            last_auto_phase = phase
+        return out_vx, out_vy, out_w, phase
 
     # ---- YOLO 검출기(--detect yolo): 학습모델 1회 로드(GPU 자동). 실패 시 색 검출로 폴백 ----
     detector_model = None
@@ -618,11 +644,12 @@ def main():
                                 deadband_mm=APPROACH_DEADBAND_MM, min_safe_mm=APPROACH_MIN_SAFE_MM,
                                 face_tol_deg=APPROACH_FACE_TOL_DEG, kx=APPROACH_KX, kw=APPROACH_KW,
                                 vx_max=APPROACH_VX_MAX, w_max=APPROACH_W_MAX)
-                            send(f"V {vx} {vy} {w}")
                             if st in ("ARRIVED", "TOO_CLOSE", "LOST"):
                                 send("STOP")
                                 state["armed"] = False
                                 print(f"[자율정지] {st} (range={obj_range})")
+                            else:
+                                send_auto_motion(vx, vy, w)
                         except Exception as exc:             # 제어 예외 -> 안전 정지 + 해제
                             send("STOP")
                             state["armed"] = False
@@ -641,12 +668,13 @@ def main():
                                 cam_range, bearing, CAM_APPROACH_MIN_MM,
                                 face_tol_deg=APPROACH_FACE_TOL_DEG, kw=APPROACH_KW,
                                 vx_far=CAM_APPROACH_VX, w_max=APPROACH_W_MAX)
-                            send(f"V {vx} {vy} {w}")
                             if st in ("CAM_LIMIT", "LOST"):
                                 send("STOP")
                                 state["armed"] = False
                                 print(f"[자율정지] {st} — LiDAR 미획득 상태로 60cm 도달"
                                       f"(cam~{cam_range/10:.0f}cm). 스캔평면/레벨링 확인 필요")
+                            else:
+                                send_auto_motion(vx, vy, w)
                         except Exception as exc:
                             send("STOP")
                             state["armed"] = False

@@ -7,7 +7,7 @@ import pathlib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
-from common.approach import approach_command  # noqa: E402
+from common.approach import MotionTransitionController, approach_command  # noqa: E402
 
 TARGET = 180.0
 
@@ -48,6 +48,44 @@ def main():
     _, _, w, _ = approach_command(500.0, 90.0, TARGET, w_max=30)
     assert w == 30, w
     print("  OK speed clamps (vx_max / w_max)")
+
+    # 자동주행 방향 전환: 전진에서 우회전으로 즉시 바뀌지 않고
+    # 감속 -> V 0 0 0 유지 -> 우회전 가속 순서를 지켜야 한다.
+    motion = MotionTransitionController(
+        accel_pct_s=100.0, decel_pct_s=50.0, stop_hold_s=0.3, max_dt_s=1.0)
+    assert motion.update((30, 0, 0), 0.0) == (0, 0, 0, "ACCEL")
+    assert motion.update((30, 0, 0), 0.1) == (10, 0, 0, "ACCEL")
+    assert motion.update((30, 0, 0), 0.3) == (30, 0, 0, "RUN")
+
+    vx, vy, w, phase = motion.update((0, 0, 20), 0.4)
+    assert phase == "DECEL" and 0 < vx < 30 and vy == 0 and w == 0, (vx, vy, w, phase)
+    assert motion.update((0, 0, 20), 0.9) == (0, 0, 0, "HOLD")
+    assert motion.update((0, 0, 20), 1.1) == (0, 0, 0, "HOLD")
+    assert motion.update((0, 0, 20), 1.2) == (0, 0, 0, "ACCEL")
+    vx, vy, w, phase = motion.update((0, 0, 20), 1.3)
+    assert (vx, vy, w, phase) == (0, 0, 10, "ACCEL"), (vx, vy, w, phase)
+    print("  OK auto motion: forward -> DECEL -> HOLD zero -> turn ACCEL")
+
+    # 같은 방향의 속도 변경은 불필요한 완전 정지 없이 slew 제한만 적용한다.
+    motion.reset()
+    motion.update((10, 0, 0), 0.0)
+    assert motion.update((10, 0, 0), 0.1) == (10, 0, 0, "RUN")
+    vx, vy, w, phase = motion.update((20, 0, 0), 0.2)
+    assert phase in ("ACCEL", "RUN") and vx > 10 and vy == 0 and w == 0
+    assert phase != "DECEL"
+    print("  OK auto motion: same direction speed change does not force a stop")
+
+    # 정방향에서 역방향으로 바뀌면 반드시 0을 거친다.
+    motion.reset()
+    motion.update((20, 0, 0), 0.0)
+    assert motion.update((20, 0, 0), 0.2) == (20, 0, 0, "RUN")
+    vx, _, _, phase = motion.update((-20, 0, 0), 0.3)
+    assert phase == "DECEL" and vx > 0
+    assert motion.update((-20, 0, 0), 0.7) == (0, 0, 0, "HOLD")
+    assert motion.update((-20, 0, 0), 1.0) == (0, 0, 0, "ACCEL")
+    vx, _, _, phase = motion.update((-20, 0, 0), 1.1)
+    assert vx < 0 and phase == "ACCEL"
+    print("  OK auto motion: forward/reverse sign change passes through zero hold")
 
     # ---- RangeGate: 원거리 배경 스파이크 억제(실측: 2m+ 값 튐) ----
     from common.approach import RangeGate
